@@ -1,37 +1,57 @@
-"""Count unordered payments with binary factors and parity projections."""
+"""Count unordered payments by extracting one generating function coefficient."""
 import os
 from math import gcd
 
 MOD = 1_000_000_007
-FINISH = 160
-LANES = 10_001
+MAX_FIELDS = 10_001
+FINISH = 100
 
-# A mask covers amounts 0..10000. AND on nonnegative integers stops
-# at the shorter operand, so short tables can share the same masks.
+# All masked tables have at most n+1 lanes. Nonnegative integer AND
+# only scans up to the shorter operand, so short tables share the masks.
 EVENS = [int.from_bytes((b'\xff'*i + bytes(i))*5001, 'little') for i in range(3)]
-TOP4 = [int.from_bytes((bytes(i) + b'\xf0')*LANES, 'little') for i in range(5)]
-TOP2 = [int.from_bytes((bytes(i) + b'\xc0')*LANES, 'little') for i in range(4)]
-HIGH = int.from_bytes(b'\0\0\0\xf8\xff'*LANES, 'little')
-LOW = int.from_bytes(b'\xff\x07\0\0\0'*LANES, 'little')
+TOP4 = [int.from_bytes((bytes(i) + b'\xf0')*MAX_FIELDS, 'little') for i in range(5)]
+TOP2 = [int.from_bytes((bytes(i) + b'\xc0')*MAX_FIELDS, 'little') for i in range(4)]
+HIGH = int.from_bytes(b'\0\0\0\xf8\xff'*MAX_FIELDS, 'little')
+LOW = int.from_bytes(b'\xff\x07\0\0\0'*MAX_FIELDS, 'little')
 
 
 def reduce_fields(x):
-    # B = 2**40, M = MOD, r = floor(B/M) = 1099. Round each lane a
-    # down to a multiple h of 2**27, then take q = floor(h*r/B).
-    # q <= a/M and a/M - q < 2**27/M + 1 + 1 (rounding h, r, q).
-    # Thus 0 <= a-q*M < 2**27 + 2*M < 2**31, with no borrow.
-    # h*r uses only bits 27..50 relative to its own lane. The top 11
-    # bits land in the cleared low bits of the next lane without overlap.
-    # Shift them back together and mask to obtain all the quotients.
+    # In each 40-bit lane a, let h be a rounded down to a multiple of
+    # 2**27. For B = 2**40, floor(B/MOD) = 1099. The product h*1099
+    # occupies bits 27..50, so adjacent products do not overlap.
+    # q = floor(h*1099/B) <= a/MOD. The three roundings lose less
+    # than 2**27/MOD + 1 + 1. Thus 0 <= a-q*MOD < 2**31.
     scaled = (x & HIGH) * 1099
     return x - (((scaled >> 40) & LOW) * MOD)
+
+
+def large_coins(n, coins):
+    # A payment contains at most two coins strictly above n/3. Pack
+    # all singletons above half at once. For each smaller c, y then
+    # includes all partners >= c, so z counts each pair once, even c+c.
+    i = len(coins)
+    half, third = n//2, n//3
+    data = bytearray(half+1)
+    while i and coins[i-1] > half:
+        i -= 1
+        data[n-coins[i]] = 1
+    y = int.from_bytes(data, 'little')
+    z = 0
+    while i and coins[i-1] > third:
+        i -= 1
+        c = coins[i]
+        y += 1 << ((n-c)*8)
+        z += y >> (8*c)
+    # At a fixed sum each of m distinct coins has at most one partner,
+    # with at most one self-pair. Add one for a possible singleton.
+    bound = 1 + (len(coins)-i+1)//2
+    return (1 << (8*n)) + y + z, bound.bit_length(), coins[:i]
 
 
 def count(n, coins):
     if not n:
         return 1
-    if coins[-1] > n:
-        coins = [c for c in coins if c <= n]
+    coins = sorted([c for c in coins if c <= n])
     k = len(coins)
     if k < 2:
         return int(k and n % coins[0] == 0)
@@ -43,125 +63,86 @@ def count(n, coins):
             n //= d
             coins = [c//d for c in coins]
     if k == 2:
-        # After normalization the count of b is fixed modulo a.
+        # gcd(a,b) = 1, so the count of b is fixed modulo a.
         a, b = coins
         first = 0 if a == 1 else n * pow(b, -1, a) % a
         return (n // b - first) // a + 1
 
-    # Lane j counts ways with gap+j left to pay. A shift and add gives
-    # the choice to take a binary factor (1+t**c) or skip it.
-    gap = taken = 0
-    if k >= 10 and coins[-1] > n//2:
-        # At most two coins strictly above n/3 can occur. Visit them
-        # largest first. y counts singletons, z counts pairs with c as
-        # the smaller coin, including (c,c). Each pair enters once.
-        # For a fixed sum the partners are unique, so m distinct coins
-        # give at most ceil(m/2) pairs (at most one self-pair). Including
-        # a singleton gives at most 51 in any lane. Eight bits suffice.
-        size, width = 1, 8
-        i = k
-        y = z = 0
-        half, third = n//2, n//3
-        while i and coins[i-1] > half:
-            i -= 1
-            y += 1 << ((n-coins[i])*8)
-        while i and coins[i-1] > third:
-            i -= 1
-            c = coins[i]
-            y += 1 << ((n-c)*8)
-            z += y >> (c*8)
-        x = (1 << (n*8)) + y + z
-        used = (1 + (k-i+1)//2).bit_length()
-        coins = coins[:i]
+    # Lane j counts ways with gap+j left to pay. Initially the table
+    # can omit all n empty low lanes. The large-coin shortcut instead
+    # constructs the full table in one-byte lanes (k <= 100).
+    if coins[-1] > n//3 and len(set(coins)) == k:
+        x, used, coins = large_coins(n, coins)
+        if not coins:
+            return x & 255
+        if len(coins) == 1:
+            return sum(x.to_bytes(n+1, 'little')[::coins[0]])
+        gap = 0
+        size = 1
         odd = [c for c in coins if c & 1]
     else:
         odd = [c for c in coins if c & 1]
-        size = min(5, max(1, (len(odd)-3)//8))
-        width = 8*size
-        # Grow from the low end, omitting the gap of empty lanes. Any
-        # three distinct odd coins have distinct subset sums by parity
-        # and positivity. With m factors each lane is <= 2**max(0,m-3),
-        # strictly below 2**width for m <= width+2. Trim before masking.
-        x = 1
+        size = min(3, max(1, (len(odd)-3)//8))
         gap = n
-        for c in odd:
-            x += x << (c*width)
-            gap -= c
-            taken += 1
-            if gap <= 0 or taken == width+2:
-                break
-        if gap < 0:
-            x >>= -gap * width
-            gap = 0
-        used = max(1, taken-2)
+        x = used = 1
+    # Split each odd c using 1/(1-t**c) = (1+t**c)/(1-t**(2*c)).
+    # After these binary choices, all remaining coins are even. Store
+    # the ones already even at half value, ready for the next round.
     even = [c >> 1 for c in coins if not c & 1]
-
-    # For each odd c, 1/(1-t**c) = (1+t**c)/(1-t**(2*c)). The
-    # remaining denominations are all even, so keep only even unpaid
-    # amounts and halve. Coin types that have become equal stay separate.
+    width = 8*size
     while True:
         half = n >> 1
         last = n <= FINISH
-        steps = odd[taken:] if taken else odd
         if last:
-            # Expand all remaining multiplicities as binary digits. At
-            # most one digit above half can be set, so use lookups there.
-            if taken or even:
-                steps = steps + [2*c for c in odd[:taken] + even]
+            # Finish in one round. At most one binary digit above half
+            # can be used, so leave those digits for individual lookups.
+            steps = []
             singles = []
-            factors = []
-            for c in steps:
+            for c in odd + [2*v for v in even]:
                 while c <= half:
-                    factors.append(c)
+                    steps.append(c)
                     c *= 2
                 if c <= n:
                     singles.append(c)
-            steps = factors
             if gap:
                 x <<= gap*width
                 gap = 0
-        taken = 0
-        if gap and steps:
-            if used + len(steps) <= width and sum(steps) <= gap:
-                for c in steps:
-                    x += x << (c*width)
-                    gap -= c
-                used += len(steps)
-                steps = ()
-            else:
-                x <<= gap * width
-                gap = 0
-
-        # A full count is bounded by the product of (1+N//c) over all
-        # but the first original coin, whose count is fixed by the rest.
-        # It can exceed 40 bits. Maintain lane < 2**used instead. Each
-        # step at most doubles a lane, projection just selects lanes.
-        # Before a possible overflow, check for unused bits, widen or
-        # reduce to 31 bits. All later operations preserve congruence.
-        if used + len(steps) <= width:
-            for c in steps:
-                x += x >> (c*width)
-            used += len(steps)
         else:
-            for c in steps:
-                if used == width:
-                    if not x & TOP4[size-1]:
-                        used -= 4
-                    elif size == 5:
-                        x = reduce_fields(x)
-                        used = 31
-                    elif not x & TOP2[size-1]:
-                        used -= 2
-                    else:
-                        data = bytearray(x.to_bytes((n+1)*size, 'little'))
-                        out = bytearray((n+1)*(size+1))
-                        for i in range(size):
-                            out[i::size+1] = data[i::size]
-                        x = int.from_bytes(out, 'little')
-                        size += 1
-                        width += 8
+            steps = odd
+        # Smallest first keeps a growing table short. Once aligned,
+        # large steps first delay growth of the low lanes.
+        steps.sort(reverse=not gap)
+        for c in steps:
+            # Each addition needs at most one more bit per lane. Test
+            # for headroom, widen or reduce BEFORE a carry is possible.
+            # Width predictions affect cost only, never this invariant.
+            if used == width:
+                if not x & TOP4[size-1]:
+                    used -= 4
+                elif size == 5:
+                    x = reduce_fields(x)
+                    used = 31
+                elif not x & TOP2[size-1]:
+                    used -= 2
+                else:
+                    data = bytearray(x.to_bytes((n+1-gap)*size, 'little'))
+                    out = bytearray((n+1-gap)*(size+1))
+                    for i in range(size):
+                        out[i::size+1] = data[i::size]
+                    x = int.from_bytes(out, 'little')
+                    size += 1
+                    width += 8
+            if gap:
+                # Move the origin down by c. The unshifted copy takes
+                # c. Drop negative unpaid amounts before any mask.
+                x += x << (c*width)
+                gap -= c
+                if gap < 0:
+                    x >>= -gap*width
+                    gap = 0
+            else:
                 x += x >> (c*width)
-                used += 1
+            used += 1
         if last:
             mask = (1 << width) - 1
             result = x & mask
@@ -169,16 +150,17 @@ def count(n, coins):
                 result += (x >> (c*width)) & mask
             return result % MOD
 
+        # Select even unpaid amounts and halve. Equal denominations
+        # produced by halving must remain separate factors.
         odd = [c for c in odd if c <= half]
         if even:
             odd += [c for c in even if c & 1]
             even = [c >> 1 for c in even if not c & 1]
         if not odd and not even:
             return 0 if gap else (x & ((1 << width)-1)) % MOD
-
-        if size <= 2:
-            # Clear the discarded lanes in place. Each becomes the high
-            # half of a wider lane, so no conversion to bytes is needed.
+        grow = used + len(odd)//2 > width
+        if size <= 2 and grow:
+            # Discarded lanes become the high halves of wider lanes.
             if gap & 1:
                 x >>= width
             x &= EVENS[size]
@@ -186,12 +168,17 @@ def count(n, coins):
             gap = (gap+1) >> 1
         else:
             data = bytearray(x.to_bytes((n+1-gap)*size, 'little'))
-            new = size + (size < 5 and (half <= FINISH or used+len(odd) > width))
+            # For long rounds skip intermediate copies. Otherwise
+            # reserve one more byte only if growth looks likely.
+            new = 5 if used + len(odd) >= 50 else min(5, size + grow)
             start = (gap & 1) * size
             gap = (gap+1) >> 1
-            out = bytearray((half+1-gap)*new)
-            for i in range(size):
-                out[i::new] = data[start+i::2*size]
+            if new == 1:
+                out = data[start::2]
+            else:
+                out = bytearray((half+1-gap)*new)
+                for i in range(size):
+                    out[i::new] = data[start+i::2*size]
             x = int.from_bytes(out, 'little')
             size = new
         n, width = half, 8*size
@@ -202,13 +189,12 @@ def main():
     destination = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
     name, = os.listdir(folder)
     with open(os.path.join(folder, name), 'rb') as src:
-        values = list(map(int, src.read().split()))
+        rows = iter(src.read().splitlines())
     answers = []
-    i = 1
-    for _ in range(values[0]):
-        end = i + 2 + values[i]
-        answers.append(str(count(values[i+1], values[i+2:end])))
-        i = end
+    for _ in range(int(next(rows))):
+        n = int(next(rows).split()[1])
+        coins = list(map(int, next(rows).split()))
+        answers.append(str(count(n, coins)))
     with open(os.path.join(destination, name[:-3]+'.out'), 'w') as dst:
         dst.write('\n'.join(answers)+'\n')
 
